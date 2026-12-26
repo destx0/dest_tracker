@@ -1,7 +1,7 @@
 {
   "name": "Tab Time Tracker",
   "description": "Track time spent on each website",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "{{chrome}}.manifest_version": 3,
   "{{firefox}}.manifest_version": 2,
   "icons": {
@@ -17,7 +17,8 @@
   "{{firefox}}.browser_action": {
     "default_popup": "src/popup.html"
   },
-  "permissions": ["tabs", "storage"],
+  "{{chrome}}.permissions": ["tabs", "storage"],
+  "{{firefox}}.permissions": ["tabs", "storage", "nativeMessaging"],
   "browser_specific_settings": {
     "gecko": {
       "id": "tab-time-tracker@dest_tracker.local"
@@ -33,6 +34,12 @@
     {
       "matches": ["<all_urls>"],
       "js": ["src/content.ts"],
+      "run_at": "document_end"
+    },
+    {
+      "matches": ["<all_urls>"],
+      "js": ["src/video.ts"],
+      "all_frames": true,
       "run_at": "document_end"
     }
   ]

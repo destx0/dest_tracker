@@ -1,4 +1,7 @@
 import browser from "webextension-polyfill";
+import { startUsageBridge } from "./usage-bridge";
+
+startUsageBridge();
 
 interface TabTimeData {
   url: string;
