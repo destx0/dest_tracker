@@ -1,6 +1,8 @@
 import browser from "webextension-polyfill";
+import { startSelfUpdate } from "./self-update";
 import { startUsageBridge } from "./usage-bridge";
 
+startSelfUpdate();
 startUsageBridge();
 
 interface TabTimeData {

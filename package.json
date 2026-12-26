@@ -1,13 +1,13 @@
 {
   "name": "dest_tracker",
   "private": true,
-  "version": "1.1.0",
+  "version": "1.1.1",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "dev:firefox": "TARGET_BROWSER=firefox vite",
     "build": "tsc && vite build",
-    "build:firefox": "tsc && TARGET_BROWSER=firefox vite build"
+    "build:firefox": "tsc && TARGET_BROWSER=firefox vite build && date +%s%N > dist/build-id && touch dist"
   },
   "dependencies": {
     "react": "^18.2.0",
