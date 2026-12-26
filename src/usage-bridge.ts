@@ -13,6 +13,10 @@ let reportNumber = 0;
 // Open ports from frames with a playing video, by tab. A frame that goes away closes its port.
 const videoPorts = new Map<number, Set<browser.Runtime.Port>>();
 
+export function isVideoPlaying(tabId: number): boolean {
+  return videoPorts.has(tabId);
+}
+
 function connect() {
   try {
     native = browser.runtime.connectNative(NATIVE_HOST);

@@ -1,10 +1,67 @@
 import browser from "webextension-polyfill";
+import {
+  DEFAULT_DAILY_BONUS_SECONDS,
+  DEFAULT_PRODUCTIVITY_RATIO
+} from "./lib/constants";
+import { getLastLocalDateKeys } from "./lib/dates";
+import {
+  escapeHtml,
+  favLetter,
+  hostLabel,
+  isHostnameInList,
+  normalizeSitePattern,
+  normalizeWebUrl
+} from "./lib/sites";
+import { clampRatio } from "./lib/storage";
 
 console.log("[TabTimeTracker] Content script loaded on", window.location.hostname);
 
-function isHostnameMatch(hostname: string, sitePattern: string): boolean {
-  return hostname === sitePattern || hostname.endsWith('.' + sitePattern);
+const LIMIT_PRESETS = [
+  { label: "5m", minutes: 5 },
+  { label: "15m", minutes: 15 },
+  { label: "30m", minutes: 30 },
+  { label: "1h", minutes: 60 }
+];
+
+const ACTIVITY_REPORT_THROTTLE_MS = 5000;
+let lastActivityReportAt = 0;
+
+function reportUserActivity() {
+  if (document.visibilityState !== "visible") return;
+
+  const now = Date.now();
+  if (now - lastActivityReportAt < ACTIVITY_REPORT_THROTTLE_MS) return;
+  lastActivityReportAt = now;
+
+  browser.runtime.sendMessage({ type: "userActivity" }).catch(() => {
+    // The background context can be unavailable during extension reloads.
+  });
 }
+
+function installActivityReporting() {
+  const activityEvents: Array<keyof WindowEventMap> = [
+    "focus",
+    "keydown",
+    "mousedown",
+    "mousemove",
+    "pointerdown",
+    "scroll",
+    "touchstart",
+    "wheel"
+  ];
+
+  for (const eventName of activityEvents) {
+    window.addEventListener(eventName, reportUserActivity, { passive: true, capture: true });
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") reportUserActivity();
+  });
+
+  reportUserActivity();
+}
+
+installActivityReporting();
 
 // Shared Raycast-style tokens injected once per surface.
 const RAYCAST_STYLE_ID = "tabtime-raycast-tokens";
@@ -63,10 +120,6 @@ function shortTime(seconds: number): string {
   return `${total}s`;
 }
 
-function hostLabel(host: string): string {
-  return host.replace(/^www\./, "");
-}
-
 // Single click opens modal; double click hides pill for 1 min.
 // A timer distinguishes the two so dblclick doesn't trigger the modal.
 function bindPillClicks(pill: HTMLElement) {
@@ -94,9 +147,6 @@ async function checkSiteAccess() {
     if (!response.allowed) {
       showBlockedPage(response.reason, response.cooldownEnd);
       return false;
-    }
-    if (isHostnameMatch(hostname, "amazon.in")) {
-      await browser.runtime.sendMessage({ type: "logSiteAccess", hostname: "amazon.in" });
     }
     return true;
   } catch (err) {
@@ -134,8 +184,8 @@ async function showBlockedPage(reason: string, cooldownEnd?: number) {
       ${cooldownHtml}
       <div class="tt-suggest">
         <div class="tt-suggest-label">Earn more time</div>
-        <a class="tt-btn tt-btn-primary tt-suggest-link" href="${randomSite.url}">
-          <span>Open ${randomSite.name}</span>
+        <a class="tt-btn tt-btn-primary tt-suggest-link" href="${escapeHtml(randomSite.url)}">
+          <span>Open ${escapeHtml(randomSite.name)}</span>
           <span class="tt-arrow">→</span>
         </a>
       </div>
@@ -285,6 +335,8 @@ checkSiteAccess();
 
 // ---------- Time limit auto-set ----------
 async function checkTimeLimit() {
+  if (document.getElementById("tt-limit-overlay")) return;
+
   const hostname = window.location.hostname;
 
   let accessResponse;
@@ -302,7 +354,7 @@ async function checkTimeLimit() {
   const result = await browser.storage.local.get("activeLimits");
   const activeLimits = result.activeLimits || {};
 
-  const isLimited = limitedSites.some((site: string) => isHostnameMatch(hostname, site));
+  const isLimited = isHostnameInList(hostname, limitedSites);
   if (!isLimited || activeLimits[hostname]) return;
 
   let remainingBalance = 0;
@@ -314,18 +366,33 @@ async function checkTimeLimit() {
   }
   if (remainingBalance <= 0) return;
 
-  const defaultSeconds = Math.min(remainingBalance, 300);
-  const endTime = Date.now() + defaultSeconds * 1000;
-  activeLimits[hostname] = { endTime, seconds: defaultSeconds };
-  await browser.storage.local.set({ activeLimits });
-
-  showCountdown(defaultSeconds);
+  showTimeLimitPrompt({ remainingBalanceSeconds: remainingBalance, required: true });
 }
 
-function showTimeLimitPrompt() {
+function showTimeLimitPrompt(options: { remainingBalanceSeconds?: number; required?: boolean } = {}) {
   ensureTokens();
   const existing = document.getElementById("tt-limit-overlay");
   if (existing) existing.remove();
+
+  const remainingBalance = Math.max(0, Math.floor(options.remainingBalanceSeconds ?? Number.POSITIVE_INFINITY));
+  const defaultPreset = LIMIT_PRESETS.find((preset) => preset.minutes === 15) || LIMIT_PRESETS[0];
+  const availablePresets = LIMIT_PRESETS.filter((preset) => preset.minutes * 60 <= remainingBalance);
+  const selectedPreset = availablePresets.find((preset) => preset.minutes === defaultPreset.minutes) || availablePresets[0] || null;
+  const selectedInitialMinutes = selectedPreset?.minutes || Math.max(1, Math.ceil(Math.min(remainingBalance, 5 * 60) / 60));
+  const sliderMaxMinutes = Number.isFinite(remainingBalance) ? Math.max(1, Math.min(60, Math.ceil(remainingBalance / 60))) : 60;
+  const presetButtons = LIMIT_PRESETS.map((preset) => {
+    const seconds = preset.minutes * 60;
+    const disabled = seconds > remainingBalance;
+    const selected = selectedPreset?.minutes === preset.minutes;
+    return `<button class="tt-quick ${selected ? "selected" : ""}" data-minutes="${preset.minutes}" ${disabled ? "disabled" : ""}>${preset.label}</button>`;
+  }).join("");
+  const fallbackButton = !availablePresets.length && Number.isFinite(remainingBalance) && remainingBalance > 0
+    ? `<button class="tt-quick selected" data-minutes="${selectedInitialMinutes}">${shortTime(remainingBalance)}</button>`
+    : "";
+  const balanceNote = Number.isFinite(remainingBalance)
+    ? `<div class="tt-limit-note">${shortTime(remainingBalance)} available today</div>`
+    : "";
+  const cancelLabel = options.required ? "Back" : "Cancel";
 
   const overlay = document.createElement("div");
   overlay.id = "tt-limit-overlay";
@@ -335,24 +402,24 @@ function showTimeLimitPrompt() {
         <div class="tt-window">
           <span></span><span></span><span></span>
         </div>
-        <div class="tt-limit-eyebrow">Set time limit</div>
+        <div class="tt-limit-eyebrow">Choose session</div>
       </div>
       <div class="tt-limit-body">
         <div class="tt-limit-display">
-          <span class="tt-limit-value">5</span>
+          <span class="tt-limit-value">${selectedInitialMinutes}</span>
           <span class="tt-limit-unit">min</span>
         </div>
         <div class="tt-quick-row">
-          <button class="tt-quick" data-minutes="0.17">10s</button>
-          <button class="tt-quick selected" data-minutes="5">5m</button>
-          <button class="tt-quick" data-minutes="30">30m</button>
+          ${presetButtons}
+          ${fallbackButton}
         </div>
+        ${balanceNote}
         <div class="tt-slider-wrap">
-          <input type="range" class="tt-slider" min="1" max="60" value="5" step="1" aria-label="Minutes">
+          <input type="range" class="tt-slider" min="1" max="${sliderMaxMinutes}" value="${Math.min(selectedInitialMinutes, sliderMaxMinutes)}" step="1" aria-label="Minutes">
         </div>
-        <div class="tt-slider-marks"><span>1m</span><span>60m</span></div>
+        <div class="tt-slider-marks"><span>1m</span><span>${sliderMaxMinutes}m</span></div>
         <button class="tt-btn-primary tt-confirm">Set limit</button>
-        <button class="tt-btn-tertiary tt-cancel">Cancel</button>
+        <button class="tt-btn-tertiary tt-cancel">${cancelLabel}</button>
       </div>
     </div>
   `;
@@ -421,7 +488,7 @@ function showTimeLimitPrompt() {
       font-weight: 500;
     }
     #tt-limit-overlay .tt-quick-row {
-      display: flex; gap: 6px; justify-content: center;
+      display: flex; gap: 6px; justify-content: center; flex-wrap: wrap;
     }
     #tt-limit-overlay .tt-quick {
       background: transparent;
@@ -444,6 +511,16 @@ function showTimeLimitPrompt() {
       background: var(--tt-surface-elevated);
       color: var(--tt-on-dark);
       border-color: var(--tt-hairline-strong);
+    }
+    #tt-limit-overlay .tt-quick:disabled {
+      opacity: 0.38;
+      cursor: not-allowed;
+    }
+    #tt-limit-overlay .tt-limit-note {
+      margin-top: -8px;
+      text-align: center;
+      font-size: 12px;
+      color: var(--tt-mute);
     }
     #tt-limit-overlay .tt-slider-wrap { margin-top: 4px; }
     #tt-limit-overlay .tt-slider {
@@ -517,17 +594,19 @@ function showTimeLimitPrompt() {
   const confirmBtn = overlay.querySelector(".tt-confirm") as HTMLButtonElement;
   const cancelBtn = overlay.querySelector(".tt-cancel") as HTMLButtonElement;
 
-  let selectedMinutes = 5;
+  let selectedMinutes = selectedInitialMinutes;
   function updateDisplay(minutes: number) {
-    selectedMinutes = minutes;
-    if (minutes < 1) {
-      valueDisplay.textContent = String(Math.round(minutes * 60));
+    const maxMinutes = Number.isFinite(remainingBalance) ? Math.max(1, Math.ceil(remainingBalance / 60)) : 60;
+    selectedMinutes = Math.min(minutes, maxMinutes);
+    if (selectedMinutes < 1) {
+      valueDisplay.textContent = String(Math.round(selectedMinutes * 60));
       unitDisplay.textContent = "sec";
     } else {
-      valueDisplay.textContent = String(Math.round(minutes));
+      valueDisplay.textContent = String(Math.round(selectedMinutes));
       unitDisplay.textContent = "min";
     }
   }
+  updateDisplay(Math.min(selectedInitialMinutes, sliderMaxMinutes));
 
   slider.addEventListener("input", () => {
     updateDisplay(parseFloat(slider.value));
@@ -535,6 +614,7 @@ function showTimeLimitPrompt() {
   });
   quickBtns.forEach(btn => {
     btn.addEventListener("click", () => {
+      if ((btn as HTMLButtonElement).disabled) return;
       const minutes = parseFloat((btn as HTMLElement).dataset.minutes || "5");
       slider.value = String(minutes);
       updateDisplay(minutes);
@@ -543,16 +623,25 @@ function showTimeLimitPrompt() {
     });
   });
   confirmBtn.addEventListener("click", async () => {
-    const seconds = Math.round(selectedMinutes * 60);
+    const seconds = Number.isFinite(remainingBalance)
+      ? Math.min(Math.round(selectedMinutes * 60), remainingBalance)
+      : Math.round(selectedMinutes * 60);
     await setTimeLimit(seconds);
     overlay.remove();
   });
-  cancelBtn.addEventListener("click", () => overlay.remove());
+  cancelBtn.addEventListener("click", () => {
+    if (!options.required) overlay.remove();
+    // The prompt stays until the page is really left: going back may not leave this site.
+    else if (window.history.length > 1) window.history.back();
+    else browser.runtime.sendMessage({ type: "closeTab" });
+  });
   overlay.addEventListener("keydown", (e) => {
     if (e.key === "Enter") {
-      const seconds = Math.round(selectedMinutes * 60);
+      const seconds = Number.isFinite(remainingBalance)
+        ? Math.min(Math.round(selectedMinutes * 60), remainingBalance)
+        : Math.round(selectedMinutes * 60);
       setTimeLimit(seconds).then(() => overlay.remove());
-    } else if (e.key === "Escape") {
+    } else if (e.key === "Escape" && !options.required) {
       overlay.remove();
     }
   });
@@ -615,7 +704,7 @@ function showCountdown(totalSeconds: number) {
     #tt-countdown.danger .tt-pill-time { color: var(--tt-accent-red); }
   `;
 
-  document.head.appendChild(style);
+  pill.appendChild(style); // goes away with the pill
   document.body.appendChild(pill);
 
   bindPillClicks(pill);
@@ -632,7 +721,7 @@ function showCountdown(totalSeconds: number) {
     const result = await browser.storage.local.get("activeLimits");
     const activeLimits = result.activeLimits || {};
     const limit = activeLimits[hostname];
-    if (!limit) { clearInterval(tickInterval); return; }
+    if (!limit) { clearInterval(tickInterval); pill.remove(); return; }
     const remaining = Math.max(0, Math.ceil((limit.endTime - Date.now()) / 1000));
     const m = Math.floor(remaining / 60);
     const s = remaining % 60;
@@ -640,13 +729,13 @@ function showCountdown(totalSeconds: number) {
     pill.classList.remove("warning", "danger");
     if (remaining <= 10) pill.classList.add("danger");
     else if (remaining <= 30) pill.classList.add("warning");
-    if (remaining <= 0) clearInterval(tickInterval);
   }, 1000);
 }
 
 checkTimeLimit();
 
 async function checkExistingLimit() {
+  if (document.getElementById("tt-countdown")) return; // already counting, or hidden for a minute
   const hostname = window.location.hostname;
   const result = await browser.storage.local.get("activeLimits");
   const activeLimits = result.activeLimits || {};
@@ -658,12 +747,27 @@ async function checkExistingLimit() {
 }
 checkExistingLimit();
 
+async function refreshAccessAndLimit() {
+  if (document.visibilityState !== "visible") return;
+  const allowed = await checkSiteAccess();
+  if (!allowed) return;
+  await checkTimeLimit();
+  await checkExistingLimit();
+}
+
+document.addEventListener("visibilitychange", () => {
+  refreshAccessAndLimit();
+});
+window.addEventListener("focus", () => {
+  refreshAccessAndLimit();
+});
+
 // ---------- Floating productive timer (Raycast, enriched) ----------
 async function checkProductiveSite() {
   const hostname = window.location.hostname;
   const result = await browser.storage.local.get("productiveSites");
   const productiveSites = result.productiveSites || [];
-  const isProductive = productiveSites.some((site: string) => isHostnameMatch(hostname, site));
+  const isProductive = isHostnameInList(hostname, productiveSites);
   if (isProductive) showProductiveTimer();
 }
 
@@ -784,10 +888,15 @@ async function showProductiveTimer() {
   hostDisplay.textContent = hostLabel(hostname);
 
   let elapsed = 0;
+  let productivityRatio = DEFAULT_PRODUCTIVITY_RATIO;
   async function getInitialTime() {
-    const result = await browser.storage.local.get("timeTracking");
+    const [result, ratioResponse] = await Promise.all([
+      browser.storage.local.get("timeTracking"),
+      browser.runtime.sendMessage({ type: "getProductivityRatio" })
+    ]);
     const timeTracking = result.timeTracking || {};
     if (timeTracking[hostname]) elapsed = timeTracking[hostname].timeSpent;
+    productivityRatio = clampRatio(ratioResponse.ratio);
   }
   await getInitialTime();
 
@@ -797,7 +906,7 @@ async function showProductiveTimer() {
     const seconds = elapsed % 60;
     if (hours > 0) sessionDisplay.textContent = `${hours}:${String(minutes).padStart(2,'0')}:${String(seconds).padStart(2,'0')}`;
     else sessionDisplay.textContent = `${minutes}:${String(seconds).padStart(2,'0')}`;
-    const earned = Math.floor(elapsed * 0.5);
+    const earned = Math.floor(elapsed * productivityRatio);
     earnedDisplay.textContent = `+${shortTime(earned)}`;
   }
   renderSession();
@@ -812,10 +921,10 @@ async function showProductiveTimer() {
     try {
       const response = await browser.runtime.sendMessage({ type: "getDailyBalance" });
       const balance = response.balance;
-      const total = balance ? Math.max(0, balance.total) : Math.max(0, Math.floor(elapsed * 0.5) + 900);
+      const total = balance ? Math.max(0, balance.total) : Math.max(0, Math.floor(elapsed * productivityRatio) + DEFAULT_DAILY_BONUS_SECONDS);
       balanceDisplay.textContent = shortTime(total);
     } catch {
-      balanceDisplay.textContent = shortTime(Math.max(0, Math.floor(elapsed * 0.5)));
+      balanceDisplay.textContent = shortTime(Math.max(0, Math.floor(elapsed * productivityRatio)));
     }
   }
   refreshBalance();
@@ -852,7 +961,7 @@ async function showProductiveTimeUpPopup() {
       <h2 class="tt-timeup-title">Take a break?</h2>
       <div class="tt-timeup-actions">
         <button class="tt-btn-primary tt-continue">Keep working</button>
-        <a class="tt-btn-secondary tt-break" href="${randomSite.url}">Open ${randomSite.name}</a>
+        <a class="tt-btn-secondary tt-break" href="${escapeHtml(randomSite.url)}">Open ${escapeHtml(randomSite.name)}</a>
       </div>
     </div>
   `;
@@ -1024,6 +1133,46 @@ function ensureModalStyle() {
     #tt-modal-overlay .ttm-bal-value { font-size: 30px; font-weight: 600; line-height: 1.1; font-variant-numeric: tabular-nums; }
     #tt-modal-overlay .ttm-bal-meta { font-size: 11px; color: var(--tt-mute); }
 
+    #tt-modal-overlay .ttm-setting {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 10px 12px;
+      background: var(--tt-surface-elevated);
+      border: 1px solid var(--tt-hairline);
+      border-radius: 10px;
+    }
+    #tt-modal-overlay .ttm-setting-copy { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+    #tt-modal-overlay .ttm-setting-title { font-size: 12px; font-weight: 500; color: var(--tt-ink); }
+    #tt-modal-overlay .ttm-setting-sub { font-size: 10px; color: var(--tt-ash); }
+    #tt-modal-overlay .ttm-setting-controls { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+    #tt-modal-overlay .ttm-minutes-input {
+      width: 68px;
+      background: var(--tt-surface-card);
+      border: 1px solid var(--tt-hairline);
+      color: var(--tt-on-dark);
+      border-radius: 8px;
+      padding: 7px 8px;
+      font-family: inherit;
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+      outline: none;
+    }
+    #tt-modal-overlay .ttm-minutes-input:focus { border-color: var(--tt-hairline-strong); }
+    #tt-modal-overlay .ttm-setting-unit { font-size: 11px; color: var(--tt-mute); }
+    #tt-modal-overlay .ttm-save-allowance,
+    #tt-modal-overlay .ttm-save-ratio {
+      background: var(--tt-primary);
+      color: var(--tt-on-primary);
+      border: none;
+      border-radius: 8px;
+      padding: 8px 10px;
+      cursor: pointer;
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 500;
+    }
+    #tt-modal-overlay .ttm-save-allowance:hover,
+    #tt-modal-overlay .ttm-save-ratio:hover { background: var(--tt-primary-pressed); }
+
     #tt-modal-overlay .ttm-limit-row {
       display: flex; align-items: center; justify-content: space-between;
       padding: 10px 12px; background: var(--tt-surface-card);
@@ -1173,13 +1322,15 @@ async function openManagementModal() {
   let tab: "limited" | "productive" | "redirects" = "limited";
 
   async function fetchAll() {
-    const [td, ls, ps, rs, wh, db, al] = await Promise.all([
+    const [td, ls, ps, rs, wh, db, da, pr, al] = await Promise.all([
       browser.storage.local.get("timeTracking"),
       browser.runtime.sendMessage({ type: "getLimitedSites" }),
       browser.runtime.sendMessage({ type: "getProductiveSites" }),
       browser.runtime.sendMessage({ type: "getRedirectSites" }),
       browser.runtime.sendMessage({ type: "getWeeklyHistory" }),
       browser.runtime.sendMessage({ type: "getDailyBalance" }),
+      browser.runtime.sendMessage({ type: "getDailyAllowance" }),
+      browser.runtime.sendMessage({ type: "getProductivityRatio" }),
       browser.storage.local.get("activeLimits"),
     ]);
     const hostname = window.location.hostname;
@@ -1191,16 +1342,17 @@ async function openManagementModal() {
       redirects: rs.redirectSites || [],
       weekly: wh.weeklyHistory || {},
       balance: db.balance,
+      dailyAllowanceSeconds: da.seconds ?? DEFAULT_DAILY_BONUS_SECONDS,
+      productivityRatio: clampRatio(pr.ratio),
       activeLimit: limit ? Math.max(0, Math.ceil((limit.endTime - Date.now()) / 1000)) : 0,
     };
   }
 
   function renderBalance(d: any) {
-    const BALANCE_RATIO = 0.5;
-    const prodTime = d.timeData.filter((i: any) => d.productive.some((s: string) => i.url.includes(s))).reduce((a: number, i: any) => a + i.timeSpent, 0);
-    const distTime = d.timeData.filter((i: any) => d.limited.some((s: string) => i.url.includes(s))).reduce((a: number, i: any) => a + i.timeSpent, 0);
-    const earned = d.balance ? d.balance.earned : Math.floor(prodTime * BALANCE_RATIO);
-    const bonus = d.balance ? d.balance.bonus : 900;
+    const prodTime = d.timeData.filter((i: any) => isHostnameInList(i.url, d.productive)).reduce((a: number, i: any) => a + i.timeSpent, 0);
+    const distTime = d.timeData.filter((i: any) => isHostnameInList(i.url, d.limited)).reduce((a: number, i: any) => a + i.timeSpent, 0);
+    const earned = d.balance ? d.balance.earned : Math.floor(prodTime * d.productivityRatio);
+    const bonus = d.balance ? d.balance.bonus : d.dailyAllowanceSeconds;
     const spent = d.balance ? d.balance.spent : distTime;
     const totalEarned = earned + bonus;
     const remaining = d.balance ? Math.max(0, d.balance.total) : Math.max(0, totalEarned - spent);
@@ -1208,36 +1360,28 @@ async function openManagementModal() {
   }
 
   function last7(weekly: any) {
-    const days = [];
-    const today = new Date();
-    for (let i = 6; i >= 0; i--) {
-      const date = new Date(today);
-      date.setDate(date.getDate() - i);
-      const ds = date.toISOString().split("T")[0];
+    return getLastLocalDateKeys(7).map((ds) => {
+      const [year, month, day] = ds.split("-").map(Number);
+      const date = new Date(year, month - 1, day);
       const h = weekly[ds] || { totalTime: 0, productiveTime: 0, distractingTime: 0 };
-      days.push({ dayName: date.toLocaleDateString("en-US", { weekday: "narrow" }), totalTime: h.totalTime, productiveTime: h.productiveTime, distractingTime: h.distractingTime });
-    }
-    return days;
+      return { dayName: date.toLocaleDateString("en-US", { weekday: "narrow" }), totalTime: h.totalTime, productiveTime: h.productiveTime, distractingTime: h.distractingTime };
+    });
   }
 
   function fav(url: string): string {
-    try {
-      const host = new URL(url.startsWith("http") ? url : `https://${url}`).hostname;
-      const base = host.replace(/^www\./, "").split(".")[0];
-      return base ? base[0].toUpperCase() : "?";
-    } catch { return "·"; }
+    return favLetter(url);
   }
 
   function renderTop(d: any) {
     const top = [...d.timeData].sort((a, b) => b.timeSpent - a.timeSpent).slice(0, 5);
     if (!top.length) return `<div class="ttm-empty">No activity</div>`;
     return top.map((i) => {
-      const isProd = d.productive.some((s: string) => i.url.includes(s));
-      const isDist = d.limited.some((s: string) => i.url.includes(s));
+      const isProd = isHostnameInList(i.url, d.productive);
+      const isDist = isHostnameInList(i.url, d.limited);
       const cls = isProd ? "prod" : isDist ? "dist" : "";
       return `<div class="ttm-item ${cls}">
-        <div class="ttm-item-icon">${fav(i.url)}</div>
-        <div class="ttm-item-body"><span class="ttm-item-title">${i.title || i.url}</span><span class="ttm-item-sub">${i.url}</span></div>
+        <div class="ttm-item-icon">${escapeHtml(fav(i.url))}</div>
+        <div class="ttm-item-body"><span class="ttm-item-title">${escapeHtml(i.title || i.url)}</span><span class="ttm-item-sub">${escapeHtml(i.url)}</span></div>
         <span class="ttm-item-time">${shortTime(i.timeSpent)}</span>
       </div>`;
     }).join("");
@@ -1247,7 +1391,7 @@ async function openManagementModal() {
     const list = d[tab] as any[];
     if (tab === "redirects") {
       const items = list.length ? list.map((r: any, idx: number) =>
-        `<div class="ttm-row"><div><div class="ttm-row-name">${r.name}</div><div class="ttm-row-sub">${r.url}</div></div><button class="ttm-rm" data-idx="${idx}">×</button></div>`).join("")
+        `<div class="ttm-row"><div><div class="ttm-row-name">${escapeHtml(r.name)}</div><div class="ttm-row-sub">${escapeHtml(r.url)}</div></div><button class="ttm-rm" data-idx="${idx}">×</button></div>`).join("")
         : `<div class="ttm-empty">None</div>`;
       return `
         <div class="ttm-add">
@@ -1259,7 +1403,7 @@ async function openManagementModal() {
       `;
     }
     const items = list.length ? list.map((s: string, idx: number) =>
-      `<div class="ttm-row"><span class="ttm-row-name">${s}</span><button class="ttm-rm" data-idx="${idx}">×</button></div>`).join("")
+      `<div class="ttm-row"><span class="ttm-row-name">${escapeHtml(s)}</span><button class="ttm-rm" data-idx="${idx}">×</button></div>`).join("")
       : `<div class="ttm-empty">None</div>`;
     return `
       <div class="ttm-add">
@@ -1281,6 +1425,28 @@ async function openManagementModal() {
         <span class="ttm-bal-label">Available</span>
         <span class="ttm-bal-value">${shortTime(b.remaining)}</span>
         <span class="ttm-bal-meta">${shortTime(b.totalEarned)} earned</span>
+      </div>
+      <div class="ttm-setting">
+        <div class="ttm-setting-copy">
+          <span class="ttm-setting-title">Daily allowance</span>
+          <span class="ttm-setting-sub">Starting balance each day</span>
+        </div>
+        <div class="ttm-setting-controls">
+          <input class="ttm-minutes-input" type="number" min="0" step="5" value="${Math.round(d.dailyAllowanceSeconds / 60)}" aria-label="Daily allowance minutes" />
+          <span class="ttm-setting-unit">min</span>
+          <button class="ttm-save-allowance">Save</button>
+        </div>
+      </div>
+      <div class="ttm-setting">
+        <div class="ttm-setting-copy">
+          <span class="ttm-setting-title">Earn ratio</span>
+          <span class="ttm-setting-sub">Distracting seconds earned per productive second</span>
+        </div>
+        <div class="ttm-setting-controls">
+          <input class="ttm-minutes-input ttm-ratio-input" type="number" min="0" max="5" step="0.05" value="${d.productivityRatio}" aria-label="Productivity earn ratio" />
+          <span class="ttm-setting-unit">x</span>
+          <button class="ttm-save-ratio">Save</button>
+        </div>
       </div>
       ${d.activeLimit > 0 ? `<button class="ttm-limit-row"><span class="ttm-limit-label">Limit · ${shortTime(d.activeLimit)}</span><span class="ttm-limit-cta">Adjust</span></button>` : ""}
       <div class="ttm-stats">
@@ -1325,6 +1491,29 @@ async function openManagementModal() {
       });
     });
 
+    const allowanceInput = body.querySelector(".ttm-minutes-input") as HTMLInputElement | null;
+    const allowanceSave = body.querySelector(".ttm-save-allowance") as HTMLButtonElement | null;
+    if (allowanceInput && allowanceSave) {
+      const saveAllowance = async () => {
+        const minutes = Math.max(0, Number(allowanceInput.value) || 0);
+        await browser.runtime.sendMessage({ type: "updateDailyAllowance", seconds: Math.round(minutes * 60) });
+        paint();
+      };
+      allowanceSave.addEventListener("click", saveAllowance);
+      allowanceInput.addEventListener("keydown", (e) => { if (e.key === "Enter") saveAllowance(); });
+    }
+
+    const ratioInput = body.querySelector(".ttm-ratio-input") as HTMLInputElement | null;
+    const ratioSave = body.querySelector(".ttm-save-ratio") as HTMLButtonElement | null;
+    if (ratioInput && ratioSave) {
+      const saveRatio = async () => {
+        await browser.runtime.sendMessage({ type: "updateProductivityRatio", ratio: ratioInput.value });
+        paint();
+      };
+      ratioSave.addEventListener("click", saveRatio);
+      ratioInput.addEventListener("keydown", (e) => { if (e.key === "Enter") saveRatio(); });
+    }
+
     const limitRow = body.querySelector(".ttm-limit-row") as HTMLElement | null;
     if (limitRow) {
       limitRow.addEventListener("click", () => {
@@ -1338,12 +1527,12 @@ async function openManagementModal() {
     const siteInput = body.querySelector(".ttm-site-input") as HTMLInputElement | null;
     if (addBtn && siteInput) {
       const addSite = async () => {
-        const v = siteInput.value.trim();
+        const v = normalizeSitePattern(siteInput.value);
         if (!v) return;
         const cur = await browser.runtime.sendMessage({ type: tab === "limited" ? "getLimitedSites" : "getProductiveSites" });
         const key = tab === "limited" ? "limitedSites" : "productiveSites";
         const arr = cur[key === "limitedSites" ? "limitedSites" : "productiveSites"] || [];
-        if (arr.includes(v)) return;
+        if (arr.some((site: string) => normalizeSitePattern(site) === v)) return;
         arr.push(v);
         await browser.runtime.sendMessage({ type: tab === "limited" ? "updateLimitedSites" : "updateProductiveSites", sites: arr });
         paint();
@@ -1358,9 +1547,8 @@ async function openManagementModal() {
     if (rAdd && rName && rUrl) {
       const addRedirect = async () => {
         const name = rName.value.trim();
-        let url = rUrl.value.trim();
+        const url = normalizeWebUrl(rUrl.value);
         if (!name || !url) return;
-        if (!/^https?:\/\//.test(url)) url = `https://${url}`;
         const cur = await browser.runtime.sendMessage({ type: "getRedirectSites" });
         const arr = cur.redirectSites || [];
         arr.push({ name, url });

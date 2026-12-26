@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import browser from "webextension-polyfill";
+import { favLetter, getHostname, isHostnameInList } from "../lib/sites";
 import "./Popup.css";
 
 function formatTime(s: number): string {
@@ -8,11 +9,6 @@ function formatTime(s: number): string {
   if (h > 0) return `${h}h ${m}m`;
   if (m > 0) return `${m}m`;
   return `${Math.floor(s)}s`;
-}
-
-function favLetter(host: string): string {
-  const base = host.replace(/^www\./, "").split(".")[0];
-  return base ? base[0].toUpperCase() : "?";
 }
 
 export default function() {
@@ -29,8 +25,7 @@ export default function() {
   async function load() {
     const tabs = await browser.tabs.query({ active: true, currentWindow: true });
     const tab = tabs[0];
-    let hostname = "";
-    try { hostname = new URL(tab.url || "").hostname; } catch { hostname = ""; }
+    const hostname = getHostname(tab.url);
     setHost(hostname);
     const r = await browser.storage.local.get("timeTracking");
     setSeconds(r.timeTracking?.[hostname]?.timeSpent || 0);
@@ -40,15 +35,20 @@ export default function() {
     ]);
     const limited = ls.limitedSites || [];
     const productive = ps.productiveSites || [];
-    if (productive.some((s: string) => hostname.includes(s))) setTag("productive");
-    else if (limited.some((s: string) => hostname.includes(s))) setTag("distracting");
+    if (isHostnameInList(hostname, productive)) setTag("productive");
+    else if (isHostnameInList(hostname, limited)) setTag("distracting");
     else setTag("");
+  }
+
+  async function openOptions() {
+    await browser.runtime.openOptionsPage();
   }
 
   return (
     <div className="container">
       <header className="header">
         <div className="brand"><div className="mark" /><span className="title">Tab Time</span></div>
+        <button className="settings" type="button" onClick={openOptions} aria-label="Open settings">Settings</button>
       </header>
       <section className="hero">
         <div className="site">

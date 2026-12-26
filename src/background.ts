@@ -1,106 +1,55 @@
 import browser from "webextension-polyfill";
+import {
+  DEFAULT_LIMITED_SITES,
+  DEFAULT_PRODUCTIVE_SITES,
+  DEFAULT_REDIRECT_SITES
+} from "./lib/constants";
+import { getLocalDateKey } from "./lib/dates";
+import { getHostname, isHostnameInList, isHostnameMatch } from "./lib/sites";
+import {
+  ActiveLimits,
+  DailyBalance,
+  TabTimeData,
+  TimeTrackingData,
+  WeeklyHistory,
+  clampInactivityTimeoutSeconds,
+  clampRatio,
+  ensureDefaultSettings,
+  getDailyBonusSeconds,
+  getInactivityTimeoutSeconds,
+  getProductivityRatio
+} from "./lib/storage";
 import { startSelfUpdate } from "./self-update";
-import { startUsageBridge } from "./usage-bridge";
+import { isVideoPlaying, startUsageBridge } from "./usage-bridge";
 
 startSelfUpdate();
 startUsageBridge();
 
-interface TabTimeData {
-  url: string;
-  title: string;
-  timeSpent: number; // in seconds
-  lastActive: number;
-}
-
-interface TimeTrackingData {
-  [key: string]: TabTimeData;
-}
-
-interface TimeLimit {
-  endTime: number;
-  seconds: number;
-}
-
-interface ActiveLimits {
-  [hostname: string]: TimeLimit;
-}
-
-interface DailyHistory {
-  date: string; // YYYY-MM-DD format
-  totalTime: number; // in seconds
-  productiveTime: number;
-  distractingTime: number;
-}
-
-interface WeeklyHistory {
-  [date: string]: DailyHistory;
-}
-
-interface SiteAccessLog {
-  [hostname: string]: {
-    lastAccessed: number; // timestamp
-    accessCount: number;
-  };
-}
-
-interface DailyBalance {
-  date: string;
-  earned: number; // from productive time
-  spent: number; // on distracting time
-  bonus: number; // daily starting bonus (900 seconds = 15 min)
-  total: number; // earned + bonus - spent
-}
-
 let currentTabId: number | null = null;
 let startTime: number = Date.now();
+let lastUserActivityAt: number = Date.now();
+let inactivityTimeoutMs = 60 * 1000;
 
-// Default limited sites
-const DEFAULT_LIMITED_SITES = [
-  "instagram.com",
-  "youtube.com",
-  "facebook.com",
-  "twitter.com",
-  "x.com",
-  "tiktok.com",
-  "reddit.com",
-  "netflix.com",
-  "amazon.in"
-];
-
-// Special blocked sites with cooldown
-const SPECIAL_BLOCKED_SITES = {
-  "amazon.in": {
-    cooldownDays: 2,
-    message: "Amazon is blocked for 2 days after each visit"
-  }
-};
-
-const DAILY_BONUS_SECONDS = 900; // 15 minutes
-const BALANCE_RATIO = 0.5; // 1 min productive = 0.5 min distracting
-
-function isHostnameMatch(hostname: string, sitePattern: string): boolean {
-  return hostname === sitePattern || hostname.endsWith('.' + sitePattern);
+async function refreshInactivityTimeout() {
+  inactivityTimeoutMs = (await getInactivityTimeoutSeconds()) * 1000;
 }
 
-// Default productive sites
-const DEFAULT_PRODUCTIVE_SITES = [
-  "github.com",
-  "stackoverflow.com",
-  "developer.mozilla.org",
-  "docs.python.org",
-  "leetcode.com",
-  "coursera.org",
-  "udemy.com",
-  "medium.com"
-];
+function wasInactiveBefore(now: number): boolean {
+  return now - lastUserActivityAt > inactivityTimeoutMs;
+}
 
-// Default redirect sites for blocked/time-up popups
-const DEFAULT_REDIRECT_SITES = [
-  { name: "LeetCode", url: "https://leetcode.com" },
-  { name: "NeetCode", url: "https://neetcode.io" },
-  { name: "GitHub", url: "https://github.com" },
-  { name: "Stack Overflow", url: "https://stackoverflow.com" }
-];
+function markUserActivity(tabId?: number) {
+  const now = Date.now();
+  const wasInactive = wasInactiveBefore(now);
+  lastUserActivityAt = now;
+
+  if (typeof tabId === "number") {
+    currentTabId = tabId;
+  }
+  if (wasInactive || currentTabId === null) {
+    startTime = now;
+  }
+}
 
 // Load existing data
 async function loadData(): Promise<TimeTrackingData> {
@@ -119,14 +68,17 @@ async function updateCurrentTabTime() {
 
   const now = Date.now();
   const capturedStart = startTime;
+  // Watching a video is use, though nothing is pressed.
+  const activeUntil = isVideoPlaying(currentTabId) ? now : lastUserActivityAt + inactivityTimeoutMs;
+  const trackedUntil = Math.min(now, activeUntil);
   startTime = now;
 
-  const timeSpent = Math.floor((now - capturedStart) / 1000);
+  const timeSpent = Math.floor((trackedUntil - capturedStart) / 1000);
 
   if (timeSpent > 0) {
     const data = await loadData();
     const tab = await browser.tabs.get(currentTabId);
-    const url = new URL(tab.url || "").hostname || tab.url || "unknown";
+    const url = getHostname(tab.url) || tab.url || "unknown";
 
     if (!data[url]) {
       data[url] = {
@@ -150,6 +102,7 @@ browser.tabs.onActivated.addListener(async (activeInfo) => {
   await updateCurrentTabTime();
   currentTabId = activeInfo.tabId;
   startTime = Date.now();
+  markUserActivity(activeInfo.tabId);
 });
 
 // Track tab updates (URL changes)
@@ -170,12 +123,14 @@ browser.windows.onFocusChanged.addListener(async (windowId) => {
     if (tabs[0]) {
       currentTabId = tabs[0].id || null;
       startTime = Date.now();
+      markUserActivity(currentTabId || undefined);
     }
   }
 });
 
 // Initialize on startup
 browser.runtime.onStartup.addListener(async () => {
+  await refreshInactivityTimeout();
   const tabs = await browser.tabs.query({ active: true, currentWindow: true });
   if (tabs[0]) {
     currentTabId = tabs[0].id || null;
@@ -186,40 +141,39 @@ browser.runtime.onStartup.addListener(async () => {
 
 // Initialize on install
 browser.runtime.onInstalled.addListener(async () => {
+  await refreshInactivityTimeout();
   const tabs = await browser.tabs.query({ active: true, currentWindow: true });
   if (tabs[0]) {
     currentTabId = tabs[0].id || null;
     startTime = Date.now();
   }
 
-  const result = await browser.storage.local.get(["limitedSites", "productiveSites", "redirectSites"]);
-  if (!result.limitedSites) {
-    await browser.storage.local.set({ limitedSites: DEFAULT_LIMITED_SITES });
-  }
-  if (!result.productiveSites) {
-    await browser.storage.local.set({ productiveSites: DEFAULT_PRODUCTIVE_SITES });
-  }
-  if (!result.redirectSites) {
-    await browser.storage.local.set({ redirectSites: DEFAULT_REDIRECT_SITES });
-  }
+  await ensureDefaultSettings();
 
   await handleDayTransition();
 });
+
+refreshInactivityTimeout();
 
 // Update time periodically (every 10 seconds)
 setInterval(updateCurrentTabTime, 10000);
 
 // Check balance and update daily bonus
 async function checkAndUpdateDailyBalance() {
-  const today = new Date().toISOString().split('T')[0];
-  const result = await browser.storage.local.get(["dailyBalance", "timeTracking", "productiveSites", "limitedSites"]);
+  const today = getLocalDateKey();
+  const result = await browser.storage.local.get(["dailyBalance", "timeTracking", "productiveSites", "limitedSites", "dailyBonusSeconds", "productivityRatio"]);
+  const dailyBonusSeconds = typeof result.dailyBonusSeconds === "number"
+    ? result.dailyBonusSeconds
+    : await getDailyBonusSeconds();
+  const productivityRatio = clampRatio(result.productivityRatio);
 
   const dailyBalance: DailyBalance = result.dailyBalance || {
     date: today,
     earned: 0,
     spent: 0,
-    bonus: DAILY_BONUS_SECONDS,
-    total: DAILY_BONUS_SECONDS
+    bonus: dailyBonusSeconds,
+    ratio: productivityRatio,
+    total: dailyBonusSeconds
   };
 
   // Reset if new day — skip recalculation to avoid using stale timeTracking
@@ -227,9 +181,14 @@ async function checkAndUpdateDailyBalance() {
     dailyBalance.date = today;
     dailyBalance.earned = 0;
     dailyBalance.spent = 0;
-    dailyBalance.bonus = DAILY_BONUS_SECONDS;
-    dailyBalance.total = DAILY_BONUS_SECONDS;
-    await browser.storage.local.set({ dailyBalance });
+    dailyBalance.bonus = dailyBonusSeconds;
+    dailyBalance.ratio = productivityRatio;
+    dailyBalance.total = dailyBonusSeconds;
+    await browser.storage.local.set({
+      dailyBalance,
+      ...(typeof result.dailyBonusSeconds === "number" ? {} : { dailyBonusSeconds: dailyBonusSeconds }),
+      ...(typeof result.productivityRatio === "number" ? {} : { productivityRatio })
+    });
     return dailyBalance;
   }
 
@@ -242,50 +201,38 @@ async function checkAndUpdateDailyBalance() {
   let distractingTime = 0;
 
   for (const item of Object.values(timeTracking) as TabTimeData[]) {
-    if (productiveSites.some((site: string) => isHostnameMatch(item.url, site))) {
+    if (isHostnameInList(item.url, productiveSites)) {
       productiveTime += item.timeSpent;
     }
-    if (limitedSites.some((site: string) => isHostnameMatch(item.url, site))) {
+    if (isHostnameInList(item.url, limitedSites)) {
       distractingTime += item.timeSpent;
     }
   }
 
-  dailyBalance.earned = Math.floor(productiveTime * BALANCE_RATIO);
+  dailyBalance.bonus = dailyBonusSeconds;
+  dailyBalance.ratio = productivityRatio;
+  dailyBalance.earned = Math.floor(productiveTime * productivityRatio);
   dailyBalance.spent = distractingTime;
   dailyBalance.total = dailyBalance.bonus + dailyBalance.earned - dailyBalance.spent;
 
-  await browser.storage.local.set({ dailyBalance });
+  await browser.storage.local.set({
+    dailyBalance,
+    ...(typeof result.dailyBonusSeconds === "number" ? {} : { dailyBonusSeconds: dailyBonusSeconds }),
+    ...(typeof result.productivityRatio === "number" ? {} : { productivityRatio })
+  });
   return dailyBalance;
 }
 
 // Check if site can be accessed
 async function canAccessSite(hostname: string): Promise<{ allowed: boolean; reason?: string; cooldownEnd?: number }> {
-  const result = await browser.storage.local.get(["siteAccessLog", "dailyBalance", "limitedSites"]);
-  const siteAccessLog: SiteAccessLog = result.siteAccessLog || {};
+  const result = await browser.storage.local.get(["dailyBalance", "limitedSites"]);
   const limitedSites = result.limitedSites || DEFAULT_LIMITED_SITES;
   
   // Check if it's a limited site
-  const isLimited = limitedSites.some((site: string) => isHostnameMatch(hostname, site));
+  const isLimited = isHostnameInList(hostname, limitedSites);
   
   if (!isLimited) {
     return { allowed: true };
-  }
-  
-  // Check special blocked sites (like Amazon)
-  for (const [blockedSite, config] of Object.entries(SPECIAL_BLOCKED_SITES)) {
-    if (isHostnameMatch(hostname, blockedSite)) {
-      const lastAccess = siteAccessLog[blockedSite]?.lastAccessed || 0;
-      const cooldownMs = config.cooldownDays * 24 * 60 * 60 * 1000;
-      const cooldownEnd = lastAccess + cooldownMs;
-      
-      if (Date.now() < cooldownEnd) {
-        return { 
-          allowed: false, 
-          reason: config.message,
-          cooldownEnd 
-        };
-      }
-    }
   }
   
   // Check balance
@@ -301,19 +248,6 @@ async function canAccessSite(hostname: string): Promise<{ allowed: boolean; reas
   return { allowed: true };
 }
 
-// Log site access
-async function logSiteAccess(hostname: string) {
-  const result = await browser.storage.local.get("siteAccessLog");
-  const siteAccessLog: SiteAccessLog = result.siteAccessLog || {};
-  
-  siteAccessLog[hostname] = {
-    lastAccessed: Date.now(),
-    accessCount: (siteAccessLog[hostname]?.accessCount || 0) + 1
-  };
-  
-  await browser.storage.local.set({ siteAccessLog });
-}
-
 // Consolidated day transition: archive old day, then reset tracking and update today
 let isHandlingDayTransition = false;
 
@@ -323,7 +257,7 @@ async function handleDayTransition() {
 
   try {
     const now = new Date();
-    const today = now.toISOString().split('T')[0];
+    const today = getLocalDateKey(now);
     const result = await browser.storage.local.get([
       "weeklyHistory", "limitedSites", "productiveSites", "lastHistoryUpdate", "timeTracking"
     ]);
@@ -340,10 +274,10 @@ async function handleDayTransition() {
 
     for (const item of Object.values(timeTracking) as TabTimeData[]) {
       totalTime += item.timeSpent;
-      if (productiveSites.some((site: string) => isHostnameMatch(item.url, site))) {
+      if (isHostnameInList(item.url, productiveSites)) {
         productiveTime += item.timeSpent;
       }
-      if (limitedSites.some((site: string) => isHostnameMatch(item.url, site))) {
+      if (isHostnameInList(item.url, limitedSites)) {
         distractingTime += item.timeSpent;
       }
     }
@@ -380,7 +314,7 @@ async function handleDayTransition() {
 
     // Clean up old entries (keep only last 30 days)
     const thirtyDaysAgo = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
-    const cutoffDate = thirtyDaysAgo.toISOString().split('T')[0];
+    const cutoffDate = getLocalDateKey(thirtyDaysAgo);
     const cleaned = { ...weeklyHistory };
     let hasCleaned = false;
     for (const date in cleaned) {
@@ -414,9 +348,10 @@ setInterval(checkTimeLimits, 1000);
 const processingLimits = new Set<string>();
 
 async function checkTimeLimits() {
-  const result = await browser.storage.local.get(["activeLimits", "productiveSites"]);
+  const result = await browser.storage.local.get(["activeLimits", "productiveSites", "redirectSites"]);
   const activeLimits: ActiveLimits = result.activeLimits || {};
   const productiveSites = result.productiveSites || DEFAULT_PRODUCTIVE_SITES;
+  const redirectSites = result.redirectSites || DEFAULT_REDIRECT_SITES;
   const now = Date.now();
   
   for (const [hostname, limit] of Object.entries(activeLimits)) {
@@ -430,9 +365,7 @@ async function checkTimeLimits() {
       processingLimits.add(hostname);
       
       // Check if this is a productive site
-      const isProductive = productiveSites.some((site: string) => 
-        isHostnameMatch(hostname, site)
-      );
+      const isProductive = isHostnameInList(hostname, productiveSites);
       
       if (isProductive) {
         // For productive sites, send message to show popup instead of closing
@@ -440,7 +373,7 @@ async function checkTimeLimits() {
         let messageSent = false;
         
         for (const tab of tabs) {
-          if (tab.url && tab.url.includes(hostname) && tab.id) {
+          if (tab.url && tab.id && isHostnameMatch(getHostname(tab.url), hostname)) {
             try {
               await browser.tabs.sendMessage(tab.id, { 
                 type: "showProductiveTimeUpPopup" 
@@ -460,20 +393,39 @@ async function checkTimeLimits() {
           console.log(`Removed time limit for productive site: ${hostname}`);
         }
       } else {
-        // For distracting sites, close all tabs with this hostname
+        const isYouTube = isHostnameMatch(hostname, "youtube.com");
         const tabs = await browser.tabs.query({});
-        const tabsToClose = tabs.filter(tab => tab.url && tab.url.includes(hostname) && tab.id);
-        
-        for (const tab of tabsToClose) {
-          try {
-            await browser.tabs.remove(tab.id!);
-            console.log(`Closed distracting site tab ${tab.id} for ${hostname}`);
-          } catch (error) {
-            console.log(`Could not close tab ${tab.id}:`, error);
+        const matchingTabs = tabs.filter(tab => tab.id && isHostnameMatch(getHostname(tab.url), hostname));
+
+        if (isYouTube) {
+          // Keep YouTube alive so playback can continue, but move the user away from it.
+          const target = redirectSites[Math.floor(Math.random() * redirectSites.length)] || DEFAULT_REDIRECT_SITES[0];
+          for (const tab of matchingTabs) {
+            if (!tab.active || typeof tab.windowId !== "number") continue;
+            try {
+              await browser.tabs.create({
+                url: target.url,
+                active: true,
+                windowId: tab.windowId
+              });
+              console.log(`Moved active YouTube tab ${tab.id} to the background for ${hostname}`);
+            } catch (error) {
+              console.log(`Could not background YouTube tab ${tab.id}:`, error);
+            }
+          }
+        } else {
+          // For distracting sites, close all tabs with this hostname.
+          for (const tab of matchingTabs) {
+            try {
+              await browser.tabs.remove(tab.id!);
+              console.log(`Closed distracting site tab ${tab.id} for ${hostname}`);
+            } catch (error) {
+              console.log(`Could not close tab ${tab.id}:`, error);
+            }
           }
         }
         
-        // Remove the limit after closing tabs
+        // Remove the limit after handling tabs.
         delete activeLimits[hostname];
         await browser.storage.local.set({ activeLimits });
         console.log(`Removed time limit for distracting site: ${hostname}`);
@@ -488,7 +440,17 @@ async function checkTimeLimits() {
 }
 
 // Listen for messages from popup
-browser.runtime.onMessage.addListener(async (message) => {
+browser.runtime.onMessage.addListener(async (message, sender) => {
+  if (message.type === "userActivity") {
+    markUserActivity(sender.tab?.id);
+    return { success: true };
+  }
+
+  if (message.type === "closeTab") {
+    if (sender.tab?.id !== undefined) await browser.tabs.remove(sender.tab.id);
+    return { success: true };
+  }
+
   if (message.type === "getLimitedSites") {
     const result = await browser.storage.local.get("limitedSites");
     return { limitedSites: result.limitedSites || DEFAULT_LIMITED_SITES };
@@ -534,19 +496,59 @@ browser.runtime.onMessage.addListener(async (message) => {
     return { balance };
   }
 
+  if (message.type === "getDailyAllowance") {
+    const seconds = await getDailyBonusSeconds();
+    return { seconds };
+  }
+
+  if (message.type === "updateDailyAllowance") {
+    const seconds = Math.max(0, Math.floor(Number(message.seconds) || 0));
+    await browser.storage.local.set({ dailyBonusSeconds: seconds });
+    const balance = await checkAndUpdateDailyBalance();
+    return { success: true, balance, seconds };
+  }
+
+  if (message.type === "getProductivityRatio") {
+    const ratio = await getProductivityRatio();
+    return { ratio };
+  }
+
+  if (message.type === "updateProductivityRatio") {
+    const ratio = clampRatio(message.ratio);
+    await browser.storage.local.set({ productivityRatio: ratio });
+    const balance = await checkAndUpdateDailyBalance();
+    return { success: true, balance, ratio };
+  }
+
+  if (message.type === "getInactivityTimeout") {
+    const seconds = await getInactivityTimeoutSeconds();
+    return { seconds };
+  }
+
+  if (message.type === "updateInactivityTimeout") {
+    const seconds = clampInactivityTimeoutSeconds(message.seconds);
+    await browser.storage.local.set({ inactivityTimeoutSeconds: seconds });
+    inactivityTimeoutMs = seconds * 1000;
+    return { success: true, seconds };
+  }
+
   if (message.type === "resetUsage") {
+    const dailyBonusSeconds = await getDailyBonusSeconds();
+    const productivityRatio = await getProductivityRatio();
+    const today = getLocalDateKey();
     await browser.storage.local.set({
       timeTracking: {},
       dailyBalance: {
-        date: new Date().toISOString().split('T')[0],
+        date: today,
         earned: 0,
         spent: 0,
-        bonus: DAILY_BONUS_SECONDS,
-        total: DAILY_BONUS_SECONDS
+        bonus: dailyBonusSeconds,
+        ratio: productivityRatio,
+        total: dailyBonusSeconds
       },
       weeklyHistory: {},
       activeLimits: {},
-      lastHistoryUpdate: new Date().toISOString().split('T')[0]
+      lastHistoryUpdate: today
     });
     return { success: true };
   }
@@ -556,8 +558,4 @@ browser.runtime.onMessage.addListener(async (message) => {
     return result;
   }
   
-  if (message.type === "logSiteAccess") {
-    await logSiteAccess(message.hostname);
-    return { success: true };
-  }
 });
